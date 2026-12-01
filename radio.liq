@@ -155,11 +155,7 @@ pandora_show = rotate(
    pandora_songs_a, pandora_callsigns, pandora_songs_b, pandora_commercials]
 )
 
-# --- Emergency fallback ---
-somafm_synphaera = input.http(
-  id="somafm",
-  "http://ice1.somafm.com/synphaera-128-mp3"
-)
+# --- Final fallback: silence ---
 silence_source = blank(id="silence")
 
 # ===========================================
@@ -193,17 +189,16 @@ queue = request.queue(id="queue")
 # MAIN OUTPUT CHAIN
 # ===========================================
 
-# Priority: DJ > Queue > Schedule > SomaFM > Silence
-# track_sensitive=false so the schedule takes over from SomaFM immediately
-# at startup (an HTTP stream never ends a "track", so track_sensitive=true
-# would lock SomaFM in forever once it grabs the output)
+# Priority: DJ > Queue > Schedule > Silence
+# track_sensitive=false so a higher-priority source (a DJ going live, a queued
+# request, or the schedule at startup) takes over the output immediately rather
+# than only at the next track boundary.
 radio = fallback(
   track_sensitive=false,
   [
     dj_input,
     queue,
     schedule,
-    somafm_synphaera,
     silence_source
   ]
 )
@@ -216,7 +211,7 @@ radio = fallback(
 # (ratio=50. => decode ~50x realtime to keep CPU peaks low); `replaygain`
 # then applies that fixed per-track gain. Unlike dynamic `normalize` this
 # does not pump. `limit` is a brickwall safety net for stray peaks and for
-# live DJ / SomaFM input (which carry no replaygain tags, so replaygain
+# live DJ input (which carries no replaygain tags, so replaygain
 # passes them through unchanged).
 enable_replaygain_metadata(ratio=50.)
 radio = replaygain(radio)
@@ -238,6 +233,5 @@ log("Schedule:")
 log("  10pm-2am: Noisefloor (true random)")
 log("  10-11am, 5-6pm: Pandora's Box (2 songs/callsign/2 songs/commercial)")
 log("  All other hours: AUTODJ (2 songs/callsign/2 songs/commercial)")
-log("Emergency fallback: SomaFM Synphaera")
 log("Request queue: queue.push / queue.queue / queue.ignore")
 log("Telnet control: port 1234")
