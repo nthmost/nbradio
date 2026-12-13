@@ -1,18 +1,11 @@
-# ⚠️ UNCOMMITTED WORK IN THIS CLONE — read before starting new work
+# WIP status — beyla-rescue-2026-12-12 branch
 
-As of 2026-10-19 this working tree has unaudited in-progress changes that were
-**deliberately left uncommitted**. Run `git status` to see them. Highlights:
+The uncommitted work that used to sit in beyla's clone (big `nowplaying_web.py` rewrite,
+`genre/` deletion, `knob-admin.service` rename, `submit_scan.py`) was **rescued into commit
+`4d511b9`** on this branch before beyla was wiped (2026-12-12). Nothing is uncommitted anymore.
 
-- `nowplaying_web.py`  — large rewrite (+481 lines), state unknown
-- `genre/` package     — deleted (−2003 lines) + `requirements-genre.txt` removed
-- `radio.service`      — `ExecStartPre` playlist-regen line removed (ALREADY live; just uncommitted)
-- `nowplaying.service`, `radio-listener.service`, `CLAUDE.md` — minor edits
-- `admin.service` → `knob-admin.service` — staged rename
-- `submit_scan.py`     — new, untracked
+It is still **unaudited**. Later commits on this branch removed Shazam (`1e7b3bc`) and adapted
+radio.liq to the ffmpeg-less liquidsoap 2.4.7 + sample-library fallback. Merging to `main` is
+Naomi's call.
 
-**Bring this up with Naomi and decide what to commit/discard BEFORE doing new work.**
-Do NOT `git clean` / `reset --hard` — nothing here is backed up elsewhere.
-
-(The live KNOB config `/etc/liquidsoap/radio.liq` is byte-identical to the committed
-repo as of 2026-10-19; this WIP does not affect it. This file is intentionally
-untracked. Pending task: ReplayGain loudness normalization in radio.liq.)
+Rebuild status and next steps: `nthmost-systems/beyla-from-scratch/HANDOFF.md`.
