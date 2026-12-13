@@ -155,6 +155,16 @@ pandora_show = rotate(
    pandora_songs_a, pandora_callsigns, pandora_songs_b, pandora_commercials]
 )
 
+# --- Sample library: keeps KNOB on air without the media drive ---
+# A small mixed ogg/mp3 set on the internal disk (NOT the swappable media drive),
+# so the stream keeps playing if the drive is missing, unmounted, or mid-swap.
+# When the drive is absent, every /media/radio playlist above comes up empty
+# and the schedule is unavailable, so the fallback chain drops through to here.
+sample_library = playlist(
+  id="sample_library", mode="randomize", reload_mode="watch",
+  "/srv/radio/sample-library"
+)
+
 # --- Final fallback: silence ---
 silence_source = blank(id="silence")
 
@@ -189,7 +199,7 @@ queue = request.queue(id="queue")
 # MAIN OUTPUT CHAIN
 # ===========================================
 
-# Priority: DJ > Queue > Schedule > Silence
+# Priority: DJ > Queue > Schedule > Sample library > Silence
 # track_sensitive=false so a higher-priority source (a DJ going live, a queued
 # request, or the schedule at startup) takes over the output immediately rather
 # than only at the next track boundary.
@@ -199,6 +209,7 @@ radio = fallback(
     dj_input,
     queue,
     schedule,
+    sample_library,
     silence_source
   ]
 )
