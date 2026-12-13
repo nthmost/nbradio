@@ -569,9 +569,6 @@ OPENAPI_SPEC = {
                                 "icecast_connected": {"type": "boolean", "description": "Whether Icecast is reachable"},
                                 "dj_connected": {"type": "boolean", "description": "Whether a live DJ is connected to the harbor input"},
                                 "dj_client_ip": {"type": "string", "nullable": True, "description": "IP address of connected DJ client"},
-                                "shazam_artist": {"type": "string", "description": "Shazam-recognized artist (for DJ sets)"},
-                                "shazam_title": {"type": "string", "description": "Shazam-recognized title (for DJ sets)"},
-                                "shazam_url": {"type": "string", "description": "Shazam match URL"},
                                 "genre_override": {
                                     "type": "object", "nullable": True,
                                     "description": "Active genre override, or null if normal schedule",

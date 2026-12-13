@@ -26,17 +26,8 @@ from nowplaying import (
     SCHEDULE,
 )
 
-try:
-    from shazamio import Shazam
-    SHAZAM_AVAILABLE = True
-except ImportError:
-    SHAZAM_AVAILABLE = False
-
-import asyncio
 import shutil
 import sqlite3
-import subprocess
-import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -188,90 +179,6 @@ _cache = {"data": None, "ts": 0}
 CACHE_TTL = 1.5
 
 
-# --- Shazam recognition state -------------------------------------------------
-
-_shazam_lock = threading.Lock()
-_shazam_state = {
-    "dj_connected": False,
-    "dj_client_ip": None,
-    "title": None,
-    "artist": None,
-    "url": None,
-}
-
-SHAZAM_INTERVAL = 30  # seconds between recognition attempts
-SAMPLE_DURATION = 15  # seconds of audio to capture
-
-
-def _capture_stream_sample(path, duration=SAMPLE_DURATION):
-    """Capture audio from the Icecast stream to a WAV file."""
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", "http://localhost:8000/stream.ogg",
-             "-t", str(duration), "-ar", "44100", "-ac", "1", path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=duration + 10,
-        )
-        return True
-    except Exception:
-        return False
-
-
-def _recognize_sample(path):
-    """Run Shazam recognition on an audio file. Returns (artist, title, url) or Nones."""
-    try:
-        shazam = Shazam()
-        result = asyncio.run(shazam.recognize(path))
-        track = result.get("track")
-        if track:
-            return (
-                track.get("subtitle"),
-                track.get("title"),
-                track.get("url"),
-            )
-    except Exception:
-        pass
-    return None, None, None
-
-
-def _shazam_loop():
-    """Background thread: periodically check for DJ and run Shazam recognition."""
-    # Short initial delay so the service can finish starting
-    time.sleep(5)
-    while True:
-        try:
-            harbor = get_harbor_status()
-            if harbor["connected"]:
-                artist, title, url = None, None, None
-                if SHAZAM_AVAILABLE:
-                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                        sample_path = f.name
-                    try:
-                        if _capture_stream_sample(sample_path):
-                            artist, title, url = _recognize_sample(sample_path)
-                    finally:
-                        try:
-                            os.unlink(sample_path)
-                        except OSError:
-                            pass
-                with _shazam_lock:
-                    _shazam_state["dj_connected"] = True
-                    _shazam_state["dj_client_ip"] = harbor["client_ip"]
-                    _shazam_state["title"] = title
-                    _shazam_state["artist"] = artist
-                    _shazam_state["url"] = url
-            else:
-                with _shazam_lock:
-                    _shazam_state["dj_connected"] = False
-                    _shazam_state["dj_client_ip"] = None
-                    _shazam_state["title"] = None
-                    _shazam_state["artist"] = None
-                    _shazam_state["url"] = None
-        except Exception:
-            pass
-        time.sleep(SHAZAM_INTERVAL)
-
-
 def get_now_playing():
     """Return now-playing dict, cached for CACHE_TTL seconds."""
     now_ts = time.monotonic()
@@ -317,13 +224,14 @@ def get_now_playing():
         listeners = icecast.get("listeners", 0)
         listener_peak = icecast.get("listener_peak", 0)
 
-    # Check DJ/Shazam state
-    with _shazam_lock:
-        dj_connected = _shazam_state["dj_connected"]
-        dj_client_ip = _shazam_state["dj_client_ip"]
-        shazam_artist = _shazam_state["artist"]
-        shazam_title = _shazam_state["title"]
-        shazam_url = _shazam_state["url"]
+    # Live DJ on the harbor input? (one liquidsoap telnet call; result is
+    # covered by the CACHE_TTL cache above, so no background thread needed)
+    try:
+        harbor = get_harbor_status()
+    except Exception:
+        harbor = {"connected": False, "client_ip": None}
+    dj_connected = harbor["connected"]
+    dj_client_ip = harbor["client_ip"]
 
     if dj_connected:
         source = "LIVE DJ"
@@ -345,9 +253,6 @@ def get_now_playing():
         "genre_override": fetch_genre_override(),
         "dj_connected": dj_connected,
         "dj_client_ip": dj_client_ip,
-        "shazam_artist": shazam_artist,
-        "shazam_title": shazam_title,
-        "shazam_url": shazam_url,
     }
 
     with _cache_lock:
@@ -484,19 +389,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     border: 1px solid #3a2a5a;
   }
   .genre-badge.hidden { display: none; }
-  .shazam-info {
-    margin-top: 0.75rem;
-    padding: 0.5rem 0.75rem;
-    background: #1a1a2a;
-    border: 1px solid #2a2a4a;
-    border-radius: 4px;
-    font-size: 0.85rem;
-  }
-  .shazam-info.hidden { display: none; }
-  .shazam-label { color: var(--dim); font-size: 0.7rem; letter-spacing: 0.1em; text-transform: uppercase; }
-  .shazam-track { color: var(--text); }
-  .shazam-track a { color: var(--cyan); text-decoration: none; }
-  .shazam-track a:hover { text-decoration: underline; }
   .player-wrap { display: flex; align-items: center; gap: 0.75rem; }
   .play-btn {
     width: 44px; height: 44px;
@@ -584,9 +476,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div class="remaining" id="remaining">--:--</div>
   <div id="sourceBadge"></div>
   <div class="genre-badge hidden" id="genreBadge"></div>
-  <div class="shazam-info hidden" id="shazamInfo">
-    <span class="shazam-track" id="shazamTrack"></span>
-  </div>
 </div>
 
 <div class="card">
@@ -723,24 +612,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       genreBadge.classList.remove('hidden');
     } else {
       genreBadge.classList.add('hidden');
-    }
-
-    // Shazam info (when DJ is live)
-    var shazamEl = $('shazamInfo');
-    if (d.dj_connected && d.shazam_title) {
-      var shazamHtml = '<span class="shazam-label">Shazam: </span>';
-      var trackText = '';
-      if (d.shazam_artist) trackText += esc(d.shazam_artist) + ' \u2014 ';
-      trackText += esc(d.shazam_title);
-      if (d.shazam_url) {
-        shazamHtml += '<a href="' + esc(d.shazam_url) + '" target="_blank">' + trackText + '</a>';
-      } else {
-        shazamHtml += trackText;
-      }
-      $('shazamTrack').innerHTML = shazamHtml;
-      shazamEl.classList.remove('hidden');
-    } else {
-      shazamEl.classList.add('hidden');
     }
 
     // When DJ is live, hide remaining time (meaningless for live input)
@@ -1167,14 +1038,6 @@ def main():
     parser.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
     parser.add_argument("--bind", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
     args = parser.parse_args()
-
-    # Start background DJ detection / Shazam recognition thread
-    shazam_thread = threading.Thread(target=_shazam_loop, daemon=True)
-    shazam_thread.start()
-    if SHAZAM_AVAILABLE:
-        print("Shazam recognition: enabled")
-    else:
-        print("Shazam recognition: disabled (shazamio not installed)")
 
     server = ThreadingHTTPServer((args.bind, args.port), NowPlayingHandler)
     print(f"Now Playing dashboard: http://{args.bind}:{args.port}/")
