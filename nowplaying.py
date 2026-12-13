@@ -133,9 +133,14 @@ def get_harbor_status():
     return {"connected": False, "client_ip": None}
 
 
+# liquidsoap 2.4: the icecast output's telnet id is "output.icecast"
+# (was "/stream_ogg" on the old box). Set OUTPUT_ID to match radio.liq.
+OUTPUT_ID = "output.icecast"
+
+
 def get_remaining():
     """Get seconds remaining on current track from Liquidsoap."""
-    resp = telnet_command("/stream_ogg.remaining")
+    resp = telnet_command(f"{OUTPUT_ID}.remaining")
     if resp:
         for line in resp.splitlines():
             line = line.strip()
@@ -156,33 +161,42 @@ def parse_meta_block(text):
     return meta
 
 
+def _on_air_filename(meta):
+    """Find the on-air file by matching title/artist against live requests.
+
+    liquidsoap 2.4 has no request.on_air and the output metadata carries no
+    rid/filename, so match the newest request whose title+artist agree.
+    """
+    rids = (telnet_command("request.all") or "").split()
+    for rid in sorted((r for r in rids if r.isdigit()), key=int, reverse=True):
+        req = parse_meta_block(telnet_command(f"request.metadata {rid}") or "")
+        if (req.get("title", "") == meta.get("title", "")
+                and req.get("artist", "") == meta.get("artist", "")
+                and req.get("filename")):
+            return req["filename"]
+    return None
+
+
 def get_telnet_metadata():
     """Get current track metadata from Liquidsoap telnet."""
-    resp = telnet_command("/stream_ogg.metadata")
+    resp = telnet_command(f"{OUTPUT_ID}.metadata")
     if not resp:
         return None
 
-    # Parse the most recent metadata block (highest --- N --- number)
-    blocks = resp.split("--- ")
-    if len(blocks) < 2:
+    # Blocks look like "--- N ---"; in liquidsoap 2.4 N=1 is the most recent.
+    blocks = {}
+    for chunk in resp.split("--- ")[1:]:
+        num, _, body = chunk.partition(" ---")
+        if num.strip().isdigit():
+            blocks[int(num)] = parse_meta_block(body)
+    meta = next((blocks[n] for n in sorted(blocks) if blocks[n]), None)
+    if not meta:
         return None
 
-    # Last block is the most recent
-    meta = parse_meta_block(blocks[-1])
-
-    # Also get filename from request.on_air + request.metadata
-    rid_resp = telnet_command("request.on_air")
-    if rid_resp:
-        rid = rid_resp.strip()
-        req_meta_resp = telnet_command(f"request.metadata {rid}")
-        if req_meta_resp:
-            req_meta = parse_meta_block(req_meta_resp)
-            if "filename" in req_meta:
-                meta["filename"] = req_meta["filename"]
-            if "initial_uri" in req_meta:
-                meta["initial_uri"] = req_meta["initial_uri"]
-
-    return meta if meta else None
+    filename = _on_air_filename(meta)
+    if filename:
+        meta["filename"] = filename
+    return meta
 
 
 def format_duration(seconds):
