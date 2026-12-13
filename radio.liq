@@ -213,8 +213,12 @@ radio = fallback(
 # does not pump. `limit` is a brickwall safety net for stray peaks and for
 # live DJ input (which carries no replaygain tags, so replaygain
 # passes them through unchanged).
-enable_replaygain_metadata(ratio=50.)
-radio = replaygain(radio)
+# DISABLED 2026-12-02: ReplayGain pinned liquidsoap at 100% CPU (decode every
+# track at ratio=50) and wedged the icecast output on this 4-core box. Stream is
+# stable without it. Proper fix: pre-compute replaygain_track_gain tags into the
+# files offline so playback reads the tag instead of decoding live.
+# enable_replaygain_metadata(ratio=50.)
+# radio = replaygain(radio)
 radio = limit(radio)
 
 output.icecast(
