@@ -9,3 +9,8 @@ radio.liq to the ffmpeg-less liquidsoap 2.4.7 + sample-library fallback. Merging
 Naomi's call.
 
 Rebuild status and next steps: `nthmost-systems/beyla-from-scratch/HANDOFF.md`.
+
+**2026-12-13:** `nowplaying_web.py` trimmed to the dashboard + `/api/now-playing` only.
+The `/incoming` submission-review queue and the genre-override badge (both genre_index.db /
+radio_api `:8081` features) were removed. The page's play button now pulls the stream from
+icecast `:8000` on the same host, since there is no Apache front anymore.
