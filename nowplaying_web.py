@@ -61,15 +61,10 @@ def get_now_playing():
         artist = artist or icecast.get("artist", "")
         title = title or icecast.get("title", "")
 
-    # Detect source from filename
+    # Source = the schedule slot (matches radio.liq's switch; end hour exclusive).
+    # Don't guess from the file path: AUTODJ's playlist includes MOBCOIN and
+    # pandoras_box files too, so path-based guessing mislabels AUTODJ tracks.
     source = current_source
-    if filename:
-        if "MOBCOIN" in filename:
-            source = "Noisefloor"
-        elif "pandoras_box" in filename:
-            source = "Pandora's Box"
-        else:
-            source = "AUTODJ"
 
     listeners = 0
     listener_peak = 0
