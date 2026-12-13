@@ -56,7 +56,7 @@ dj_harbor = input.harbor(
   port=8005,
   auth=dj_auth,
   max=30.0,
-  on_connect=fun(metadata) -> log("DJ connected: #{metadata}")
+  on_connect=fun(m) -> log("DJ connected: #{m}")
 )
 
 # Silence detection: after 15s of silence, source becomes unavailable
