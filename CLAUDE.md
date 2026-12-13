@@ -20,11 +20,23 @@ Internet radio station built with Liquidsoap and Icecast.
 | icecast2 | 8000 | icecast2 | Stream server, serves `/stream.ogg` |
 | liquidsoap | 8005 (DJ), 1234 (telnet) | liquidsoap | Audio routing, mixing, and scheduling |
 | radio-listener | - | radio | Outputs stream to local ALSA sound card |
-| nowplaying | 8080 | radio | Web dashboard and JSON API |
+| knob-panel | 8082 | nthmost | **Primary public-facing KNOB panel** — FastAPI + SSE systems monitor. Repo: `~/projects/git/knob-conductor-panel/` |
+| nowplaying | 8080 | radio | Secondary dashboard and JSON API (legacy `/nbradio/` path) |
 
-## Web Dashboard
+## Public URLs
+
+**`knob-panel` (port 8082) is the canonical KNOB UI.** It serves the root of:
+- `https://knob.nthmost.net/` — public
+- `https://knob.nthmost.com/` — public alias
+- `http://beyla.local:8082/` — LAN direct
+
+Do NOT replace these with the nowplaying dashboard (port 8080). The nowplaying
+dashboard lives at the deprecated `/nbradio/` path and is a separate, simpler service.
+
+## nowplaying Dashboard
 
 `nowplaying_web.py` serves a dark-themed live dashboard with an in-browser audio player.
+Intentionally preserved at the `/nbradio/` path — useful as a lightweight fallback view.
 
 - **Public URL**: `https://nthmost.com/nbradio/`
 - **LAN URL**: `http://beyla.local/nbradio/`

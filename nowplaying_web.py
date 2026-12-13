@@ -33,8 +33,153 @@ except ImportError:
     SHAZAM_AVAILABLE = False
 
 import asyncio
+import shutil
+import sqlite3
 import subprocess
 import tempfile
+from pathlib import Path
+from urllib.parse import parse_qs
+
+MEDIA_ROOT = Path("/media/radio")
+SUBMISSIONS_DB = MEDIA_ROOT / "genre_index.db"
+
+# --- Incoming submission helpers ----------------------------------------------
+
+GENRE_TREE = {
+    "Bass":       ["Dubstep", "Deep Dubstep", "Leftfield Bass", "Grime", "Garage",
+                   "Drum & Bass", "Breakbeat", "Glitch Hop", "Big Beat", "Freeform Bass", "Riddim"],
+    "Chill":      ["Lofi", "Chillout", "Downtempo", "Chillstep", "Ambient", "Trip Hop"],
+    "Electronic": ["House", "Progressive House", "Trance", "IDM", "Glitch Hop"],
+    "Hip-Hop":    ["Hip-Hop", "Trap", "Beats"],
+    "Pop/Rock":   ["Pop", "Rock", "Indie"],
+    "Blues/Soul": ["Blues"],
+    "Punk":       ["Punk"],
+    "Dub/Reggae": ["Dub"],
+    "Metal":      ["Heavy Metal", "Death Metal"],
+    "Classical":  ["Orchestral"],
+    "Jazz":       ["Jazz"],
+}
+
+
+def _genre_dest(genre_parent, genre_sub):
+    parent = (genre_parent or "_unclassified").replace("/", "-")
+    sub = (genre_sub or "").replace("/", "-").strip()
+    base = MEDIA_ROOT / "AUTODJ" / "songs" / parent
+    return base / sub if sub else base
+
+
+def _db():
+    conn = sqlite3.connect(str(SUBMISSIONS_DB))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _get_pending():
+    with _db() as db:
+        return [dict(r) for r in db.execute("""
+            SELECT s.id, s.submitted_by, s.submitted_at,
+                   t.path, t.filename, t.artist, t.title,
+                   t.album, t.genre_raw, t.duration
+            FROM submissions s JOIN tracks t ON s.track_id = t.id
+            WHERE s.status = 'pending'
+            ORDER BY s.submitted_by, s.submitted_at
+        """)]
+
+
+AUDIO_MIME = {
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+}
+
+
+def _audio_path(sub_id):
+    """Return (Path, mime_type) for a submission's audio file, or (None, None)."""
+    with _db() as db:
+        row = db.execute("""
+            SELECT t.path FROM submissions s JOIN tracks t ON s.track_id=t.id
+            WHERE s.id=?
+        """, (sub_id,)).fetchone()
+    if not row:
+        return None, None
+    p = MEDIA_ROOT / row["path"]
+    if not p.exists():
+        return None, None
+    return p, AUDIO_MIME.get(p.suffix.lower(), "audio/octet-stream")
+
+
+def _approve_one(db, sub_id, genre_parent, genre_sub):
+    """Move one file and update DB within an already-open connection. Returns (ok, msg)."""
+    row = db.execute("""
+        SELECT s.id, s.track_id, t.path
+        FROM submissions s JOIN tracks t ON s.track_id = t.id
+        WHERE s.id = ? AND s.status = 'pending'
+    """, (sub_id,)).fetchone()
+    if not row:
+        return False, f"{sub_id}: not found or already reviewed"
+
+    src = MEDIA_ROOT / row["path"]
+    if not src.exists():
+        return False, f"{sub_id}: file missing"
+
+    dest_dir = _genre_dest(genre_parent, genre_sub)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    if dest.exists():
+        dest = dest_dir / f"{src.stem}_{sub_id}{src.suffix}"
+
+    shutil.move(str(src), dest)
+
+    rel = str(dest.relative_to(MEDIA_ROOT))
+    db.execute("""
+        UPDATE tracks
+        SET path=?, filename=?, directory=?, filesize=?,
+            genre_parent=?, genre_sub=?, pass1_done=1, updated_at=datetime('now')
+        WHERE id=?
+    """, (rel, dest.name, str(dest_dir.relative_to(MEDIA_ROOT)),
+          dest.stat().st_size, genre_parent, genre_sub, row["track_id"]))
+    db.execute("""
+        UPDATE submissions SET status='approved', reviewed_at=datetime('now') WHERE id=?
+    """, (sub_id,))
+    return True, str(dest)
+
+
+def _approve(sub_ids, genre_parent, genre_sub):
+    """Approve one or more submissions. Returns (n_ok, errors)."""
+    db = _db()
+    n_ok, errors = 0, []
+    for sid in sub_ids:
+        ok, msg = _approve_one(db, sid, genre_parent, genre_sub)
+        if ok:
+            n_ok += 1
+        else:
+            errors.append(msg)
+    db.commit()
+    db.close()
+    return n_ok, errors
+
+
+def _reject(sub_ids):
+    """Reject one or more submissions, deleting staged files. Returns n_ok."""
+    db = _db()
+    n_ok = 0
+    for sub_id in sub_ids:
+        row = db.execute("""
+            SELECT t.path FROM submissions s JOIN tracks t ON s.track_id=t.id
+            WHERE s.id=? AND s.status='pending'
+        """, (sub_id,)).fetchone()
+        if not row:
+            continue
+        (MEDIA_ROOT / row["path"]).unlink(missing_ok=True)
+        db.execute("""
+            UPDATE submissions SET status='rejected', reviewed_at=datetime('now') WHERE id=?
+        """, (sub_id,))
+        n_ok += 1
+    db.commit()
+    db.close()
+    return n_ok
+
 
 # --- Response cache -----------------------------------------------------------
 
@@ -676,38 +821,342 @@ function togglePlay() {
 </html>"""
 
 
+INCOMING_HTML = (r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KNOB &#8212; Incoming</title>
+<style>
+  :root { --bg:#0e0e12; --border:#2a2a35; --text:#e0e0e0; --dim:#7a7a8a;
+          --accent:#6ec6ff; --green:#66d9a0; --magenta:#c792ea; --red:#f07178; --cyan:#89ddff; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:var(--bg); color:var(--text);
+         font-family:'SF Mono','Fira Code','Cascadia Code',monospace;
+         min-height:100vh; padding:2rem 1rem 6rem; }
+  h1 { font-size:1rem; letter-spacing:.25em; text-transform:uppercase;
+       color:var(--accent); margin-bottom:.5rem; }
+  h1 a { color:var(--dim); text-decoration:none; font-size:.8rem; margin-right:.75rem; }
+  h1 a:hover { color:var(--accent); }
+  .summary { color:var(--dim); font-size:.8rem; margin-bottom:.75rem; }
+  .shortcuts { margin-bottom:1rem; display:flex; flex-wrap:wrap; gap:.4rem; align-items:center; }
+  .shortcuts-label { color:var(--dim); font-size:.7rem; letter-spacing:.1em;
+                     text-transform:uppercase; margin-right:.25rem; }
+  .shortcut-btn { padding:.2rem .65rem; border-radius:3px; font-size:.75rem;
+    font-family:inherit; cursor:pointer; background:#1a1a24; color:var(--cyan);
+    border:1px solid var(--border); }
+  .shortcut-btn:hover { background:#2a2a3a; }
+  table { width:100%; max-width:960px; border-collapse:collapse; }
+  th { font-size:.65rem; letter-spacing:.15em; text-transform:uppercase; color:var(--dim);
+       text-align:left; padding:.4rem .6rem; border-bottom:1px solid var(--border); }
+  th.th-check { width:2rem; } th.th-play { width:2.2rem; }
+  td { padding:.5rem .6rem; border-bottom:1px solid #1e1e28; vertical-align:top; }
+  tr.playing td { background:#12121a; } tr:hover td { background:#1a1a22; }
+  .who { color:var(--cyan); font-size:.8rem; white-space:nowrap; }
+  .track-name { color:var(--text); font-size:.85rem; }
+  .track-sub { color:var(--dim); font-size:.75rem; margin-top:.1rem; }
+  .genre-tag { color:var(--magenta); font-size:.75rem; white-space:nowrap; }
+  .dur { color:var(--dim); font-size:.8rem; white-space:nowrap; }
+  .play-btn { width:28px; height:28px; border-radius:50%; border:1px solid var(--border);
+    background:transparent; color:var(--dim); font-size:.8rem; cursor:pointer;
+    display:flex; align-items:center; justify-content:center; transition:all .15s; }
+  .play-btn:hover { border-color:var(--accent); color:var(--accent); }
+  .play-btn.active { border-color:var(--green); color:var(--green); background:#0a1a10; }
+  .audio-wrap { margin-top:.4rem; display:none; }
+  .audio-wrap.open { display:block; }
+  .audio-wrap audio { width:100%; max-width:380px; height:28px; accent-color:var(--green); }
+  input[type=checkbox] { accent-color:var(--accent); width:14px; height:14px; cursor:pointer; }
+  .empty { color:var(--dim); padding:2rem 0; font-size:.9rem; display:none; }
+  .action-bar { position:fixed; bottom:0; left:0; right:0; background:#12121e;
+    border-top:1px solid var(--border); padding:.75rem 1.5rem;
+    display:flex; align-items:center; gap:.75rem; flex-wrap:wrap;
+    transform:translateY(100%); transition:transform .2s; z-index:100; }
+  .action-bar.visible { transform:translateY(0); }
+  .bar-count { color:var(--dim); font-size:.8rem; white-space:nowrap; min-width:7rem; }
+  .bar-count span { color:var(--accent); }
+  .bar-select { background:#0e0e12; color:var(--text); border:1px solid var(--border);
+    border-radius:3px; padding:.3rem .5rem; font-family:inherit; font-size:.8rem; }
+  .bar-btn { padding:.35rem .9rem; border-radius:4px; font-size:.8rem; font-family:inherit;
+    cursor:pointer; border:1px solid; letter-spacing:.05em; white-space:nowrap; }
+  .bar-approve { background:#1a3a2a; color:var(--green); border-color:#2a5a3a; }
+  .bar-approve:hover { background:#2a5a3a; }
+  .bar-reject  { background:#2a1a1a; color:var(--red); border-color:#5a2a2a; }
+  .bar-reject:hover  { background:#5a2a2a; }
+  .bar-clear { background:transparent; color:var(--dim); border-color:var(--border); }
+  .bar-clear:hover { color:var(--text); }
+  .toast { position:fixed; bottom:4.5rem; right:1.5rem; padding:.75rem 1.25rem;
+    border-radius:6px; font-size:.85rem; display:none; z-index:200; }
+  .toast.ok  { background:#1a3a2a; color:var(--green); border:1px solid #2a5a3a; }
+  .toast.err { background:#2a1a1a; color:var(--red); border:1px solid #5a2a2a; }
+</style>
+</head>
+<body>
+<h1><a href="/">&#8592; KNOB</a> Incoming Submissions</h1>
+<div class="summary" id="summary">Loading&#8230;</div>
+<div class="shortcuts" id="shortcuts" style="display:none">
+  <span class="shortcuts-label">Select by submitter:</span>
+</div>
+<table>
+<thead><tr>
+  <th class="th-check"><input type="checkbox" id="selAll" onchange="toggleAll(this)"></th>
+  <th class="th-play"></th>
+  <th>From</th><th>Track</th><th>Source Genre</th><th>Dur</th>
+</tr></thead>
+<tbody id="tbody"></tbody>
+</table>
+<div class="empty" id="empty">No pending submissions.</div>
+<div class="action-bar" id="actionBar">
+  <div class="bar-count"><span id="barCount">0</span> selected</div>
+  <select class="bar-select" id="barGP" onchange="updateBarSub()">
+    <option value="">&#8212; genre &#8212;</option>
+  </select>
+  <select class="bar-select" id="barGS">
+    <option value="">&#8212; subgenre &#8212;</option>
+  </select>
+  <button class="bar-btn bar-approve" onclick="bulkApprove()">&#10003; Approve</button>
+  <button class="bar-btn bar-reject"  onclick="bulkReject()">&#10007; Reject</button>
+  <button class="bar-btn bar-clear"   onclick="clearSel()">Clear</button>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const GENRES = """ + json.dumps(GENRE_TREE) + r""";
+var _cur = null;
+function fmt(s){if(!s)return"?";return Math.floor(s/60)+":"+(Math.floor(s%60)<10?"0":"")+Math.floor(s%60);}
+function esc(s){var d=document.createElement("div");d.textContent=s||"";return d.innerHTML;}
+function toast(msg,ok){
+  var el=document.getElementById("toast");
+  el.textContent=msg;el.className="toast "+(ok?"ok":"err");el.style.display="block";
+  setTimeout(function(){el.style.display="none";},3500);
+}
+function populateBarGP(){
+  document.getElementById("barGP").innerHTML='<option value="">&#8212; genre &#8212;</option>'
+    +Object.keys(GENRES).map(function(g){return'<option value="'+esc(g)+'">'+esc(g)+"</option>";}).join("");
+}
+function updateBarSub(){
+  var subs=GENRES[document.getElementById("barGP").value]||[];
+  document.getElementById("barGS").innerHTML='<option value="">&#8212; subgenre &#8212;</option>'
+    +subs.map(function(s){return'<option value="'+esc(s)+'">'+esc(s)+"</option>";}).join("");
+}
+function selected(){return Array.from(document.querySelectorAll(".sel:checked")).map(function(c){return parseInt(c.value);});}
+function updateBar(){
+  var sel=selected(),all=document.querySelectorAll(".sel");
+  document.getElementById("barCount").textContent=sel.length;
+  document.getElementById("actionBar").classList.toggle("visible",sel.length>0);
+  var sa=document.getElementById("selAll");
+  sa.indeterminate=sel.length>0&&sel.length<all.length;
+  sa.checked=sel.length===all.length&&all.length>0;
+}
+function toggleAll(cb){document.querySelectorAll(".sel").forEach(function(c){c.checked=cb.checked;});updateBar();}
+function selectByUser(who){
+  document.querySelectorAll(".sel").forEach(function(c){
+    var r=document.getElementById("row-"+c.value);c.checked=!!(r&&r.dataset.user===who);
+  });updateBar();
+}
+function clearSel(){document.querySelectorAll(".sel").forEach(function(c){c.checked=false;});updateBar();}
+function stopCurrent(){
+  if(!_cur)return;
+  _cur.el.pause();
+  document.getElementById("audio-"+_cur.id).classList.remove("open");
+  var pb=document.getElementById("pbtn-"+_cur.id);
+  pb.classList.remove("active");pb.innerHTML="&#9654;";
+  document.getElementById("row-"+_cur.id).classList.remove("playing");
+  _cur=null;
+}
+function togglePlay(id){
+  if(_cur&&_cur.id===id){stopCurrent();return;}
+  stopCurrent();
+  var wrap=document.getElementById("audio-"+id),audio=wrap.querySelector("audio");
+  if(!audio.getAttribute("src"))audio.src="/api/incoming/audio/"+id;
+  wrap.classList.add("open");
+  var pb=document.getElementById("pbtn-"+id);
+  pb.classList.add("active");pb.innerHTML="&#9632;";
+  document.getElementById("row-"+id).classList.add("playing");
+  audio.play().catch(function(){});
+  _cur={id:id,el:audio};
+}
+function removeRows(ids){ids.forEach(function(id){var r=document.getElementById("row-"+id);if(r)r.remove();});}
+function checkEmpty(){
+  var n=document.getElementById("tbody").querySelectorAll("tr").length;
+  document.getElementById("empty").style.display=n?"none":"";
+  document.getElementById("summary").textContent=n+" pending";
+}
+function bulkApprove(){
+  var ids=selected();
+  if(!ids.length){toast("Nothing selected",false);return;}
+  var gp=document.getElementById("barGP").value;
+  if(!gp){toast("Pick a genre first",false);return;}
+  var gs=document.getElementById("barGS").value;
+  fetch("/api/incoming/approve",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({ids:ids,genre_parent:gp,genre_sub:gs})
+  }).then(function(r){return r.json();}).then(function(d){
+    if(d.ok){toast("Approved "+d.n+" track(s) → "+gp+(gs?" / "+gs:""),true);removeRows(ids);updateBar();checkEmpty();}
+    else{toast("Errors: "+(d.errors||[]).join("; "),false);}
+  }).catch(function(){toast("Request failed",false);});
+}
+function bulkReject(){
+  var ids=selected();
+  if(!ids.length){toast("Nothing selected",false);return;}
+  if(!confirm("Reject and delete "+ids.length+" track(s)?"))return;
+  fetch("/api/incoming/reject",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({ids:ids})
+  }).then(function(r){return r.json();}).then(function(d){
+    if(d.ok){toast("Rejected "+d.n+" track(s)",true);removeRows(ids);updateBar();checkEmpty();}
+    else{toast("Error: "+d.error,false);}
+  }).catch(function(){toast("Request failed",false);});
+}
+function load(){
+  fetch("/api/incoming").then(function(r){return r.json();}).then(function(data){
+    var tbody=document.getElementById("tbody"),users={};
+    tbody.innerHTML="";
+    data.forEach(function(t){users[t.submitted_by]=(users[t.submitted_by]||0)+1;});
+    var sc=document.getElementById("shortcuts");
+    if(Object.keys(users).length>1){
+      sc.style.display="flex";
+      sc.querySelectorAll(".shortcut-btn").forEach(function(b){b.remove();});
+      Object.keys(users).sort().forEach(function(u){
+        var b=document.createElement("button");b.className="shortcut-btn";
+        b.textContent=u+" ("+users[u]+")";b.onclick=function(){selectByUser(u);};
+        sc.appendChild(b);
+      });
+    }
+    document.getElementById("summary").textContent=data.length+" pending";
+    data.forEach(function(t){
+      var line=(t.artist&&t.title)?esc(t.artist)+" &#8212; "+esc(t.title):esc(t.filename);
+      var tr=document.createElement("tr");tr.id="row-"+t.id;tr.dataset.user=t.submitted_by;
+      tr.innerHTML=
+        '<td><input type="checkbox" class="sel" value="'+t.id+'" onchange="updateBar()"></td>'
+        +'<td><button class="play-btn" id="pbtn-'+t.id+'" onclick="togglePlay('+t.id+')" title="Preview">&#9654;</button></td>'
+        +'<td class="who">'+esc(t.submitted_by)+'</td>'
+        +'<td><div class="track-name">'+line+'</div>'
+          +(t.album?'<div class="track-sub">'+esc(t.album)+'</div>':"")
+          +'<div class="audio-wrap" id="audio-'+t.id+'"><audio preload="none"></audio></div></td>'
+        +'<td class="genre-tag">'+esc(t.genre_raw||"")+'</td>'
+        +'<td class="dur">'+fmt(t.duration)+'</td>';
+      tbody.appendChild(tr);
+    });
+    if(!data.length)document.getElementById("empty").style.display="";
+  });
+}
+populateBarGP();load();
+</script>
+</body>
+</html>""")
+
 # --- HTTP Handler -------------------------------------------------------------
 
 class NowPlayingHandler(BaseHTTPRequestHandler):
     """Handle GET / and GET /api/now-playing."""
 
+    def _send_json(self, data, status=200):
+        payload = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _send_html(self, html):
+        payload = html.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):
-        # Normalize path: strip trailing slash for matching, but keep root as /
         path = self.path.split("?")[0].split("#")[0]
 
         if path == "/api/now-playing":
-            data = get_now_playing()
-            payload = json.dumps(data).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(get_now_playing())
+
+        elif path == "/api/incoming":
+            self._send_json(_get_pending())
+
+        elif path.startswith("/api/incoming/audio/"):
+            try:
+                sub_id = int(path.split("/")[-1])
+            except ValueError:
+                self.send_error(400)
+                return
+            fpath, mime = _audio_path(sub_id)
+            if not fpath:
+                self.send_error(404)
+                return
+            filesize = fpath.stat().st_size
+            range_hdr = self.headers.get("Range")
+            if range_hdr:
+                try:
+                    rng = range_hdr.replace("bytes=", "").split("-")
+                    r_start = int(rng[0]) if rng[0] else 0
+                    r_end   = int(rng[1]) if len(rng) > 1 and rng[1] else filesize - 1
+                except (ValueError, IndexError):
+                    r_start, r_end = 0, filesize - 1
+                length = r_end - r_start + 1
+                self.send_response(206)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Range", f"bytes {r_start}-{r_end}/{filesize}")
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                with open(fpath, "rb") as f:
+                    f.seek(r_start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(filesize))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                with open(fpath, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+
+        elif path == "/incoming":
+            self._send_html(INCOMING_HTML)
 
         elif path in ("/", ""):
-            payload = DASHBOARD_HTML.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_html(DASHBOARD_HTML)
+
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length)) if length else {}
+
+        if path == "/api/incoming/approve":
+            ids = body.get("ids") or ([body["id"]] if body.get("id") else None)
+            gp  = (body.get("genre_parent") or "").strip()
+            gs  = (body.get("genre_sub") or "").strip()
+            if not ids or not gp:
+                self._send_json({"ok": False, "error": "ids and genre_parent required"}, 400)
+                return
+            n_ok, errors = _approve(ids, gp, gs)
+            self._send_json({"ok": True, "n": n_ok, "errors": errors})
+
+        elif path == "/api/incoming/reject":
+            ids = body.get("ids") or ([body["id"]] if body.get("id") else None)
+            if not ids:
+                self._send_json({"ok": False, "error": "ids required"}, 400)
+                return
+            n = _reject(ids)
+            self._send_json({"ok": True, "n": n})
 
         else:
             self.send_error(404)
 
     def log_message(self, format, *args):
-        """Quieter logging — just method + path."""
         pass
 
 
