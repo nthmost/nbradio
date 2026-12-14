@@ -51,6 +51,7 @@ cp .env.example .env
 ```bash
 sudo systemctl enable --now icecast2
 sudo systemctl enable --now radio.service
+sudo systemctl enable --now radio-api
 sudo systemctl enable --now radio-listener
 sudo systemctl enable --now nowplaying.service
 ```
@@ -60,7 +61,7 @@ sudo systemctl enable --now nowplaying.service
 ### Check service status
 
 ```bash
-systemctl status icecast2 radio.service radio-listener nowplaying.service
+systemctl status icecast2 radio.service radio-api radio-listener nowplaying.service
 ```
 
 ### Check the stream
@@ -70,8 +71,11 @@ systemctl status icecast2 radio.service radio-listener nowplaying.service
 curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/stream.ogg
 # Should return 200
 
-# Dashboard should be serving
-curl -s http://localhost:8080/api/now-playing | python3 -m json.tool
+# radio-api should know what's playing ("state_mode": "push" after the first track change)
+curl -s http://localhost:8081/api/now-playing | python3 -m json.tool
+
+# Dashboard should be serving (it reads radio-api)
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/
 ```
 
 ### Open the dashboard
@@ -126,17 +130,19 @@ cd /home/radio/nbradio && python3 nowplaying_web.py --port 8080
 
 | Task | Command |
 |------|---------|
-| Restart everything | `sudo systemctl restart icecast2 radio.service radio-listener nowplaying.service` |
-| Check status | `systemctl status icecast2 radio.service radio-listener nowplaying.service` |
+| Restart everything | `sudo systemctl restart icecast2 radio.service radio-api radio-listener nowplaying.service` |
+| Check status | `systemctl status icecast2 radio.service radio-api radio-listener nowplaying.service` |
 | View Liquidsoap logs | `sudo tail -f /var/log/liquidsoap/radio.log` |
 | View dashboard logs | `journalctl -u nowplaying -f` |
-| Telnet control | `telnet localhost 1234` |
+| What's playing | `curl -s localhost:8081/api/now-playing` |
+| Skip a track | `curl -s -X POST localhost:8081/api/skip` |
+| Station control | radio-api, `curl -s localhost:8081/` lists endpoints (don't script against telnet :1234; it's radio-api's) |
 
 ## Service Dependency Order
 
 ```
 icecast2 → radio.service → radio-listener
-                         → nowplaying.service
+                         → radio-api → nowplaying.service (and the KNOB panel, LED sign)
 ```
 
 The systemd unit files handle dependencies automatically.
