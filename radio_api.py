@@ -15,8 +15,22 @@ import socket
 import sqlite3
 import threading
 import time
+from datetime import datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
+
+from radio_common import (
+    OUTPUT_ID,
+    fetch_icecast_status,
+    format_duration,
+    format_hour,
+    get_harbor_status,
+    get_next_change,
+    get_remaining,
+    get_scheduled_source,
+    get_telnet_metadata,
+    telnet_batch,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -85,9 +99,11 @@ def queue_flush():
     return telnet_command("queue.flush_and_skip")
 
 
-# /api/now-playing is polled every few seconds (panel), and each call used to open
-# a telnet connection just for queue_depth. Cache it; pushes/flushes clear it.
-QUEUE_DEPTH_TTL = 10  # seconds
+# /api/now-playing is polled every few seconds (panel, sign, nowplaying page).
+# Queue depth only changes on push/flush (here) or when a queued track starts
+# (radio.liq's track event), and each of those clears the cache, so the TTL is
+# just a safety net.
+QUEUE_DEPTH_TTL = 60  # seconds
 _queue_depth_cache = {"depth": 0, "ts": 0.0}
 
 
@@ -101,7 +117,171 @@ def queue_depth_cached():
 
 def skip_track():
     """Skip the currently playing track."""
-    return telnet_command("/stream_ogg.skip")
+    return telnet_command(f"{OUTPUT_ID}.skip")
+
+
+# ---------------------------------------------------------------------------
+# Now-playing state (single owner of liquidsoap state)
+# ---------------------------------------------------------------------------
+# radio.liq pushes events here (POST /api/events/track and /api/events/dj, from
+# localhost only): one per track change and per DJ connect/disconnect. Everyone
+# else (nowplaying page, panel, LED sign) reads GET /api/now-playing, so nothing
+# polls liquidsoap's telnet for state.
+#
+# Telnet is only read when there is no push state to serve:
+#   - "poll" mode: no event received since radio-api started (radio.liq without
+#     the event hooks, or radio-api restarted mid-track). Same 1.5s-cached batch
+#     read as before; switches to "push" on the first event.
+#   - a re-seed when the current track is long overdue (a missed event), at most
+#     once per RESEED_MIN_INTERVAL.
+
+NP_POLL_TTL = 1.5          # seconds, poll-mode cache
+ICECAST_TTL = 5.0          # seconds, listener counts
+OVERDUE_SECS = 30.0        # remaining this far below zero => we missed a track event
+RESEED_MIN_INTERVAL = 30.0
+
+
+def _num(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if v >= 0 else None
+
+
+class NowPlaying:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.mode = "poll"
+        self.track = {"artist": "", "title": "", "filename": ""}
+        self.remaining = None      # seconds left as of remaining_ts
+        self.remaining_ts = 0.0
+        self.dj = {"connected": False, "client_ip": None}
+        self.last_event_ts = None  # wall clock, for /api/now-playing debugging
+        self._poll_cache = {"ts": 0.0}
+        self._last_seed = 0.0
+        self._icecast = {"data": None, "ts": 0.0}
+
+    # --- events from radio.liq ---
+
+    def on_track(self, ev):
+        with self.lock:
+            self.mode = "push"
+            self.track = {
+                "artist": str(ev.get("artist") or ""),
+                "title": str(ev.get("title") or ""),
+                "filename": str(ev.get("filename") or ""),
+            }
+            self.remaining = _num(ev.get("remaining"))
+            self.remaining_ts = time.monotonic()
+            self.last_event_ts = time.time()
+        _queue_depth_cache["ts"] = 0  # a queued track may have just started
+
+    def on_dj(self, ev):
+        with self.lock:
+            self.mode = "push"
+            connected = bool(ev.get("connected"))
+            self.dj = {"connected": connected,
+                       "client_ip": (ev.get("client_ip") or None) if connected else None}
+            self.last_event_ts = time.time()
+
+    # --- telnet (fallback only) ---
+
+    def _telnet_read(self):
+        """One batched telnet read of metadata/remaining/harbor."""
+        meta_resp, rem_resp, harbor_resp = telnet_batch([
+            f"{OUTPUT_ID}.metadata", f"{OUTPUT_ID}.remaining", "input.harbor.status",
+        ])
+        meta = get_telnet_metadata(meta_resp) if meta_resp is not None else None
+        remaining = get_remaining(rem_resp) if rem_resp is not None else None
+        try:
+            if harbor_resp is None:
+                raise ValueError("no harbor reply")
+            dj = get_harbor_status(harbor_resp)
+        except Exception:
+            dj = {"connected": False, "client_ip": None}
+        track = {k: (meta or {}).get(k, "") for k in ("artist", "title", "filename")}
+        return track, remaining, dj, meta is not None
+
+    def _current_from_telnet(self):
+        now = time.monotonic()
+        if now - self._poll_cache["ts"] < NP_POLL_TTL:
+            return self._poll_cache["value"]
+        track, remaining, dj, _ = self._telnet_read()
+        value = (track, remaining, dj)
+        self._poll_cache = {"ts": now, "value": value}
+        return value
+
+    def _reseed_if_overdue(self):
+        with self.lock:
+            if self.remaining is None:
+                return
+            left = self.remaining - (time.monotonic() - self.remaining_ts)
+            if left > -OVERDUE_SECS or time.monotonic() - self._last_seed < RESEED_MIN_INTERVAL:
+                return
+            self._last_seed = time.monotonic()
+        track, remaining, _dj, ok = self._telnet_read()
+        if ok:
+            with self.lock:
+                self.track = track
+                self.remaining = remaining
+                self.remaining_ts = time.monotonic()
+
+    def _icecast_status(self):
+        now = time.monotonic()
+        if self._icecast["data"] is None or now - self._icecast["ts"] >= ICECAST_TTL:
+            self._icecast = {"data": fetch_icecast_status(), "ts": now}
+        return self._icecast["data"]
+
+    # --- the served view ---
+
+    def snapshot(self):
+        if self.mode == "push":
+            self._reseed_if_overdue()
+            with self.lock:
+                track = dict(self.track)
+                dj = dict(self.dj)
+                remaining = None
+                if self.remaining is not None:
+                    remaining = max(0.0, self.remaining - (time.monotonic() - self.remaining_ts))
+        else:
+            track, remaining, dj = self._current_from_telnet()
+
+        icecast = self._icecast_status()
+        artist, title = track["artist"], track["title"]
+        if icecast and not (artist and title):
+            artist = artist or icecast.get("artist", "")
+            title = title or icecast.get("title", "")
+
+        now = datetime.now()
+        current_source, _ = get_scheduled_source(now.hour)
+        next_hour, next_source = get_next_change(now.hour)
+        # Source = the schedule slot (matches radio.liq's switch), or LIVE DJ.
+        source = "LIVE DJ" if dj["connected"] else current_source
+
+        return {
+            "artist": artist,
+            "title": title,
+            "filename": os.path.basename(track["filename"]) if track["filename"] else "",
+            "remaining": round(remaining, 1) if remaining is not None else None,
+            "remaining_fmt": format_duration(remaining),
+            "source": source,
+            "scheduled_source": current_source,
+            "next_source": next_source or "",
+            "next_hour_fmt": format_hour(next_hour) if next_hour is not None else "",
+            "listeners": icecast.get("listeners", 0) if icecast else 0,
+            "listener_peak": icecast.get("listener_peak", 0) if icecast else 0,
+            "time": now.strftime("%I:%M:%S %p"),
+            "icecast_connected": icecast is not None,
+            "dj_connected": dj["connected"],
+            "dj_client_ip": dj["client_ip"],
+            "state_mode": self.mode,
+            "last_event": (datetime.fromtimestamp(self.last_event_ts).isoformat(timespec="seconds")
+                           if self.last_event_ts else None),
+        }
+
+
+now_playing = NowPlaying()
 
 
 # ---------------------------------------------------------------------------
@@ -670,6 +850,8 @@ class RadioAPIHandler(BaseHTTPRequestHandler):
             self._handle_queue_add()
         elif path == "/api/skip":
             self._handle_skip()
+        elif path in ("/api/events/track", "/api/events/dj"):
+            self._handle_event(path.rsplit("/", 1)[1])
         else:
             json_response(self, {"error": "not found"}, 404)
 
@@ -808,25 +990,30 @@ class RadioAPIHandler(BaseHTTPRequestHandler):
         results = db_search_tracks(query, genre=genre, limit=limit)
         json_response(self, {"results": results, "count": len(results)})
 
-    # --- Now Playing (proxy + extra state) ---
+    # --- Now Playing ---
 
     def _handle_now_playing(self):
-        # Fetch from the existing nowplaying service
-        import urllib.request
-        try:
-            req = urllib.request.Request(
-                "http://localhost:8080/api/now-playing",
-                headers={"User-Agent": "radio-api"},
-            )
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode())
-        except Exception:
-            data = {"error": "could not reach nowplaying service"}
-
-        # Augment with genre/queue state
+        data = now_playing.snapshot()
         data["genre_override"] = feeder.status()
         data["queue_depth"] = queue_depth_cached()
         json_response(self, data)
+
+    # --- Events pushed by radio.liq (localhost only) ---
+
+    def _handle_event(self, kind):
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            json_response(self, {"error": "events are localhost-only"}, 403)
+            return
+        try:
+            ev = read_body(self)
+        except Exception:
+            json_response(self, {"error": "bad json"}, 400)
+            return
+        if kind == "track":
+            now_playing.on_track(ev)
+        else:
+            now_playing.on_dj(ev)
+        json_response(self, {"ok": True})
 
     # --- Index ---
 
@@ -847,6 +1034,8 @@ class RadioAPIHandler(BaseHTTPRequestHandler):
                 "POST /api/skip": "Skip current track",
                 "GET /api/search?q=&genre=&limit=": "Search tracks",
                 "GET /api/now-playing": "Now playing + genre/queue state",
+                "POST /api/events/track": "(radio.liq, localhost only) track changed",
+                "POST /api/events/dj": "(radio.liq, localhost only) DJ connected/disconnected",
                 "GET /api/spec": "OpenAPI 3.0 spec (this API)",
             },
         }

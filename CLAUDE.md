@@ -33,6 +33,22 @@ Internet radio station built with Liquidsoap and Icecast.
 Do NOT replace these with the nowplaying dashboard (port 8080). The nowplaying
 dashboard lives at the deprecated `/nbradio/` path and is a separate, simpler service.
 
+## Now-playing state (who owns what)
+
+**radio-api (:8081) is the single owner of liquidsoap state.** radio.liq pushes
+events to it over HTTP (localhost only): `POST /api/events/track` on every track
+change (artist/title/filename/remaining) and `POST /api/events/dj` on harbor
+connect/disconnect (+ one "disconnected" at startup). radio-api serves
+`GET /api/now-playing`; the nowplaying page, the KNOB panel and the LED sign
+(`knob-sign` on beyla) all read that. **Nothing polls telnet for state.**
+
+Telnet `:1234` is for commands (queue push/flush, skip). radio-api only reads it
+as a fallback: `state_mode: "poll"` in `/api/now-playing` means no event has
+arrived since radio-api started (it flips to `"push"` on the next track), and a
+one-off re-seed happens if a track is >30s overdue (missed event).
+Shared helpers (schedule, Icecast, telnet parsing) live in `radio_common.py`
+(no third-party deps; radio-api runs on system python).
+
 ## nowplaying Dashboard
 
 `nowplaying_web.py` serves a dark-themed live dashboard with an in-browser audio player.
@@ -40,7 +56,7 @@ Intentionally preserved at the `/nbradio/` path — useful as a lightweight fall
 
 - **Public URL**: `https://nthmost.com/nbradio/`
 - **LAN URL**: `http://beyla.local/nbradio/`
-- **API endpoint**: `GET /api/now-playing` (JSON, 1.5s cache)
+- **API endpoint**: `GET /api/now-playing` (JSON, 1.5s cache; proxies radio-api)
 - **Deployed to**: `/home/radio/nbradio/` (copied from repo)
 - **Service**: `nowplaying.service` on port 8080
 - **Apache proxy**: both nthmost.com and beyla.local proxy `/nbradio/` → port 8080, `/nbradio/stream.ogg` → Icecast port 8000

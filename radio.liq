@@ -21,7 +21,11 @@ settings.server.telnet.port.set(1234)
 # The file is re-read on every connection so new DJs can be added live.
 dj_creds_file = "/etc/liquidsoap/dj_credentials"
 
+# Address of the latest DJ login attempt, reported in the DJ-connected event.
+last_dj_addr = ref("")
+
 def dj_auth(login) =
+  last_dj_addr := login.address
   user = login.user
   password = login.password
   if file.exists(dj_creds_file) then
@@ -232,6 +236,43 @@ radio = fallback(
 # radio = replaygain(radio)
 radio = limit(radio)
 
+# ===========================================
+# STATE EVENTS -> radio-api (single owner of now-playing state)
+# ===========================================
+# Push track changes and DJ connect/disconnect to radio-api, so nothing has to
+# poll this telnet port for state (telnet is for commands: queue/skip).
+# Posts run in their own thread with a short timeout: if radio-api is down
+# the post just fails (logged) and audio is unaffected.
+
+events_url = "http://127.0.0.1:8081/api/events"
+
+def post_event(kind, payload) =
+  thread.run(fast=false, on_error=fun(e) -> log("event post (#{kind}) failed: #{e}"), fun() -> begin
+    ignore(http.post(timeout=2.0, headers=[("Content-Type", "application/json")],
+      data=json.stringify(compact=true, payload), "#{events_url}/#{kind}"))
+  end)
+end
+
+# remaining()/duration() are infinite on blank/silence; JSON can't carry that.
+def finite(x) =
+  if x == x and x < 1e9 and x > -1e9 then x else -1. end
+end
+
+# Read remaining 1s into the track, once the decoder knows the length.
+radio.on_track(synchronous=false, fun(m) -> begin
+  thread.run(delay=1.0, fun() -> post_event("track", {
+    artist=m["artist"], title=m["title"], filename=m["filename"],
+    remaining=finite(radio.remaining()), duration=finite(radio.duration())}))
+end)
+
+dj_harbor.on_connect(synchronous=false, fun(_) ->
+  post_event("dj", {connected=true, client_ip=last_dj_addr()}))
+dj_harbor.on_disconnect(synchronous=false, fun() ->
+  post_event("dj", {connected=false, client_ip=""}))
+
+# A restart drops any DJ without an on_disconnect: say so explicitly.
+thread.run(delay=2.0, fun() -> post_event("dj", {connected=false, client_ip=""}))
+
 output.icecast(
   %vorbis(quality=0.5),
   host="localhost",
@@ -249,4 +290,4 @@ log("  10pm-2am: Noisefloor (true random)")
 log("  10-11am, 5-6pm: Pandora's Box (2 songs/callsign/2 songs/commercial)")
 log("  All other hours: AUTODJ (2 songs/callsign/2 songs/commercial)")
 log("Request queue: queue.push / queue.queue / queue.ignore")
-log("Telnet control: port 1234")
+log("Telnet control: port 1234 (commands only; state is pushed to radio-api)")

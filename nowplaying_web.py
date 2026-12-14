@@ -2,7 +2,7 @@
 """KNOB - Now Playing Web Dashboard
 
 Zero-dependency HTTP server serving a live dashboard and JSON API.
-Reuses data-fetching functions from nowplaying.py.
+Data comes from radio-api (/api/now-playing), which owns liquidsoap state.
 """
 
 import argparse
@@ -10,24 +10,15 @@ import json
 import os
 import threading
 import time
-from datetime import datetime
+import urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-from nowplaying import (
-    fetch_icecast_status,
-    get_harbor_status,
-    get_telnet_metadata,
-    get_remaining,
-    get_scheduled_source,
-    get_next_change,
-    telnet_batch,
-    OUTPUT_ID,
-    format_duration,
-    format_hour,
-    SCHEDULE,
-)
+# --- Now-playing data ----------------------------------------------------------
+# radio-api owns liquidsoap state (radio.liq pushes track/DJ events to it), so
+# this page reads radio-api instead of polling liquidsoap's telnet itself.
 
-# --- Response cache -----------------------------------------------------------
+RADIO_API_NOW_PLAYING = os.environ.get(
+    "RADIO_API_NOW_PLAYING", "http://localhost:8081/api/now-playing")
 
 _cache_lock = threading.Lock()
 _cache = {"data": None, "ts": 0}
@@ -35,84 +26,23 @@ CACHE_TTL = 1.5
 
 
 def get_now_playing():
-    """Return now-playing dict, cached for CACHE_TTL seconds."""
+    """Return radio-api's now-playing dict, cached for CACHE_TTL seconds."""
     now_ts = time.monotonic()
     with _cache_lock:
         if _cache["data"] is not None and (now_ts - _cache["ts"]) < CACHE_TTL:
             return _cache["data"]
-
-    icecast = fetch_icecast_status()
-    # One telnet connection for all three (was one connection per command).
-    meta_resp, remaining_resp, harbor_resp = telnet_batch([
-        f"{OUTPUT_ID}.metadata", f"{OUTPUT_ID}.remaining", "input.harbor.status",
-    ])
-    telnet_meta = get_telnet_metadata(meta_resp) if meta_resp is not None else None
-    remaining = get_remaining(remaining_resp) if remaining_resp is not None else None
-
-    now = datetime.now()
-    hour = now.hour
-    current_source, _ = get_scheduled_source(hour)
-    next_hour, next_source = get_next_change(hour)
-
-    artist = ""
-    title = ""
-    filename = ""
-
-    if telnet_meta:
-        artist = telnet_meta.get("artist", "")
-        title = telnet_meta.get("title", "")
-        filename = telnet_meta.get("filename", "")
-
-    if icecast and not (artist and title):
-        artist = artist or icecast.get("artist", "")
-        title = title or icecast.get("title", "")
-
-    # Source = the schedule slot (matches radio.liq's switch; end hour exclusive).
-    # Don't guess from the file path: AUTODJ's playlist includes MOBCOIN and
-    # pandoras_box files too, so path-based guessing mislabels AUTODJ tracks.
-    source = current_source
-
-    listeners = 0
-    listener_peak = 0
-    if icecast:
-        listeners = icecast.get("listeners", 0)
-        listener_peak = icecast.get("listener_peak", 0)
-
-    # Live DJ on the harbor input? (reply came in the batch above)
     try:
-        if harbor_resp is None:
-            raise ValueError("no harbor reply")
-        harbor = get_harbor_status(harbor_resp)
+        req = urllib.request.Request(RADIO_API_NOW_PLAYING,
+                                     headers={"User-Agent": "nowplaying"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode())
     except Exception:
-        harbor = {"connected": False, "client_ip": None}
-    dj_connected = harbor["connected"]
-    dj_client_ip = harbor["client_ip"]
-
-    if dj_connected:
-        source = "LIVE DJ"
-
-    data = {
-        "artist": artist,
-        "title": title,
-        "filename": os.path.basename(filename) if filename else "",
-        "remaining": round(remaining, 1) if remaining is not None else None,
-        "remaining_fmt": format_duration(remaining),
-        "source": source,
-        "scheduled_source": current_source,
-        "next_source": next_source or "",
-        "next_hour_fmt": format_hour(next_hour) if next_hour is not None else "",
-        "listeners": listeners,
-        "listener_peak": listener_peak,
-        "time": now.strftime("%I:%M:%S %p"),
-        "icecast_connected": icecast is not None,
-        "dj_connected": dj_connected,
-        "dj_client_ip": dj_client_ip,
-    }
-
+        data = {"error": "could not reach radio-api", "artist": "", "title": "",
+                "remaining": None, "remaining_fmt": "--:--", "icecast_connected": False,
+                "dj_connected": False, "listeners": 0, "listener_peak": 0}
     with _cache_lock:
         _cache["data"] = data
         _cache["ts"] = time.monotonic()
-
     return data
 
 
