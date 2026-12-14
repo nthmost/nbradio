@@ -129,14 +129,12 @@ def skip_track():
 # else (nowplaying page, panel, LED sign) reads GET /api/now-playing, so nothing
 # polls liquidsoap's telnet for state.
 #
-# Telnet is only read when there is no push state to serve:
-#   - "poll" mode: no event received since radio-api started (radio.liq without
-#     the event hooks, or radio-api restarted mid-track). Same 1.5s-cached batch
-#     read as before; switches to "push" on the first event.
-#   - a re-seed when the current track is long overdue (a missed event), at most
+# Telnet is only read to (re)seed that state, never per request:
+#   - once at startup (mode "seeded"; becomes "push" on the first event),
+#     retried every RESEED_MIN_INTERVAL until it succeeds;
+#   - again if the current track is long overdue (a missed event), at most
 #     once per RESEED_MIN_INTERVAL.
 
-NP_POLL_TTL = 1.5          # seconds, poll-mode cache
 ICECAST_TTL = 5.0          # seconds, listener counts
 OVERDUE_SECS = 30.0        # remaining this far below zero => we missed a track event
 RESEED_MIN_INTERVAL = 30.0
@@ -153,15 +151,15 @@ def _num(v):
 class NowPlaying:
     def __init__(self):
         self.lock = threading.Lock()
-        self.mode = "poll"
+        self.mode = "seeded"
+        self.seeded = False
         self.track = {"artist": "", "title": "", "filename": ""}
         self.remaining = None      # seconds left as of remaining_ts
         self.remaining_ts = 0.0
         self.dj = {"connected": False, "client_ip": None}
         self.last_event_ts = None  # wall clock, for /api/now-playing debugging
         self.track_started = None  # wall clock; a per-track key for change detection
-        self._poll_cache = {"ts": 0.0}
-        self._last_seed = 0.0
+        self._last_seed = -RESEED_MIN_INTERVAL
         self._icecast = {"data": None, "ts": 0.0}
 
     # --- events from radio.liq ---
@@ -206,29 +204,29 @@ class NowPlaying:
         track = {k: (meta or {}).get(k, "") for k in ("artist", "title", "filename")}
         return track, remaining, dj, meta is not None
 
-    def _current_from_telnet(self):
-        now = time.monotonic()
-        if now - self._poll_cache["ts"] < NP_POLL_TTL:
-            return self._poll_cache["value"]
-        track, remaining, dj, _ = self._telnet_read()
-        value = (track, remaining, dj)
-        self._poll_cache = {"ts": now, "value": value}
-        return value
-
-    def _reseed_if_overdue(self):
+    def _seed_if_needed(self):
+        """Telnet read only if we have nothing yet, or the track is long overdue."""
         with self.lock:
-            if self.remaining is None:
+            now = time.monotonic()
+            if now - self._last_seed < RESEED_MIN_INTERVAL:
                 return
-            left = self.remaining - (time.monotonic() - self.remaining_ts)
-            if left > -OVERDUE_SECS or time.monotonic() - self._last_seed < RESEED_MIN_INTERVAL:
-                return
-            self._last_seed = time.monotonic()
-        track, remaining, _dj, ok = self._telnet_read()
-        if ok:
-            with self.lock:
-                self.track = track
-                self.remaining = remaining
-                self.remaining_ts = time.monotonic()
+            if self.seeded or self.mode == "push":
+                if self.remaining is None:
+                    return
+                if self.remaining - (now - self.remaining_ts) > -OVERDUE_SECS:
+                    return
+            self._last_seed = now
+            first = not self.seeded and self.mode != "push"
+        track, remaining, dj, ok = self._telnet_read()
+        if not ok:
+            return
+        with self.lock:
+            self.track = track
+            self.remaining = remaining
+            self.remaining_ts = time.monotonic()
+            self.seeded = True
+            if first:
+                self.dj = dj
 
     def _icecast_status(self):
         now = time.monotonic()
@@ -239,16 +237,13 @@ class NowPlaying:
     # --- the served view ---
 
     def snapshot(self):
-        if self.mode == "push":
-            self._reseed_if_overdue()
-            with self.lock:
-                track = dict(self.track)
-                dj = dict(self.dj)
-                remaining = None
-                if self.remaining is not None:
-                    remaining = max(0.0, self.remaining - (time.monotonic() - self.remaining_ts))
-        else:
-            track, remaining, dj = self._current_from_telnet()
+        self._seed_if_needed()
+        with self.lock:
+            track = dict(self.track)
+            dj = dict(self.dj)
+            remaining = None
+            if self.remaining is not None:
+                remaining = max(0.0, self.remaining - (time.monotonic() - self.remaining_ts))
 
         icecast = self._icecast_status()
         artist, title = track["artist"], track["title"]

@@ -42,10 +42,11 @@ connect/disconnect (+ one "disconnected" at startup). radio-api serves
 `GET /api/now-playing`; the nowplaying page, the KNOB panel and the LED sign
 (`knob-sign` on beyla) all read that. **Nothing polls telnet for state.**
 
-Telnet `:1234` is for commands (queue push/flush, skip). radio-api only reads it
-as a fallback: `state_mode: "poll"` in `/api/now-playing` means no event has
-arrived since radio-api started (it flips to `"push"` on the next track), and a
-one-off re-seed happens if a track is >30s overdue (missed event).
+Telnet `:1234` is for commands (queue push/flush, skip), and **radio-api is its
+only client**; everything else (panel, nowplaying page + terminal HUD, LED sign,
+ft-nowplaying) reads radio-api. radio-api reads state over telnet only to seed:
+once at startup (`state_mode: "seeded"`, flips to `"push"` on the first event)
+and once if a track is >30s overdue (missed event), each at most every 30s.
 Shared helpers (schedule, Icecast, telnet parsing) live in `radio_common.py`
 (no third-party deps; radio-api runs on system python).
 
