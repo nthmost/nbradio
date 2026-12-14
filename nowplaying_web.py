@@ -20,6 +20,8 @@ from nowplaying import (
     get_remaining,
     get_scheduled_source,
     get_next_change,
+    telnet_batch,
+    OUTPUT_ID,
     format_duration,
     format_hour,
     SCHEDULE,
@@ -40,8 +42,12 @@ def get_now_playing():
             return _cache["data"]
 
     icecast = fetch_icecast_status()
-    telnet_meta = get_telnet_metadata()
-    remaining = get_remaining()
+    # One telnet connection for all three (was one connection per command).
+    meta_resp, remaining_resp, harbor_resp = telnet_batch([
+        f"{OUTPUT_ID}.metadata", f"{OUTPUT_ID}.remaining", "input.harbor.status",
+    ])
+    telnet_meta = get_telnet_metadata(meta_resp) if meta_resp is not None else None
+    remaining = get_remaining(remaining_resp) if remaining_resp is not None else None
 
     now = datetime.now()
     hour = now.hour
@@ -72,10 +78,11 @@ def get_now_playing():
         listeners = icecast.get("listeners", 0)
         listener_peak = icecast.get("listener_peak", 0)
 
-    # Live DJ on the harbor input? (one liquidsoap telnet call; result is
-    # covered by the CACHE_TTL cache above, so no background thread needed)
+    # Live DJ on the harbor input? (reply came in the batch above)
     try:
-        harbor = get_harbor_status()
+        if harbor_resp is None:
+            raise ValueError("no harbor reply")
+        harbor = get_harbor_status(harbor_resp)
     except Exception:
         harbor = {"connected": False, "client_ip": None}
     dj_connected = harbor["connected"]

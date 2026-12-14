@@ -106,6 +106,40 @@ def telnet_command(cmd, timeout=2):
         return None
 
 
+def telnet_batch(cmds, timeout=2):
+    """Send several commands over ONE telnet connection; return their responses.
+
+    liquidsoap ends each command's reply with an "END" line. Returns a list the
+    same length as cmds (None entries on failure).
+    """
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((TELNET_HOST, TELNET_PORT))
+        sock.sendall(("\n".join(cmds) + "\nquit\n").encode())
+        response = b""
+        while True:
+            try:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+            except socket.timeout:
+                break
+        sock.close()
+    except Exception:
+        return [None] * len(cmds)
+    replies, cur = [], []
+    for line in response.decode(errors="replace").splitlines():
+        if line.strip() == "END":
+            replies.append("\n".join(cur).strip())
+            cur = []
+        else:
+            cur.append(line)
+    replies = replies[:len(cmds)]
+    return replies + [None] * (len(cmds) - len(replies))
+
+
 def fetch_genre_override():
     """Fetch current genre override from the radio API."""
     try:
@@ -123,9 +157,13 @@ def fetch_genre_override():
     return None
 
 
-def get_harbor_status():
-    """Check if a live DJ is connected to the harbor input."""
-    resp = telnet_command("input.harbor.status")
+def get_harbor_status(resp=None):
+    """Check if a live DJ is connected to the harbor input.
+
+    resp: an already-fetched "input.harbor.status" reply (from telnet_batch).
+    """
+    if resp is None:
+        resp = telnet_command("input.harbor.status")
     if resp and "connected from" in resp.lower():
         # Response: "source client connected from 10.21.1.94"
         ip = resp.strip().split()[-1]
@@ -138,9 +176,13 @@ def get_harbor_status():
 OUTPUT_ID = "output.icecast"
 
 
-def get_remaining():
-    """Get seconds remaining on current track from Liquidsoap."""
-    resp = telnet_command(f"{OUTPUT_ID}.remaining")
+def get_remaining(resp=None):
+    """Get seconds remaining on current track from Liquidsoap.
+
+    resp: an already-fetched "<output>.remaining" reply (from telnet_batch).
+    """
+    if resp is None:
+        resp = telnet_command(f"{OUTPUT_ID}.remaining")
     if resp:
         for line in resp.splitlines():
             line = line.strip()
@@ -167,19 +209,34 @@ def _on_air_filename(meta):
     liquidsoap 2.4 has no request.on_air and the output metadata carries no
     rid/filename, so match the newest request whose title+artist agree.
     """
+    key = (meta.get("title", ""), meta.get("artist", ""))
+    if _filename_cache.get("key") == key:      # same track as last time: no telnet
+        return _filename_cache["filename"]
+    found = None
     rids = (telnet_command("request.all") or "").split()
     for rid in sorted((r for r in rids if r.isdigit()), key=int, reverse=True):
         req = parse_meta_block(telnet_command(f"request.metadata {rid}") or "")
-        if (req.get("title", "") == meta.get("title", "")
-                and req.get("artist", "") == meta.get("artist", "")
+        if (req.get("title", "") == key[0]
+                and req.get("artist", "") == key[1]
                 and req.get("filename")):
-            return req["filename"]
-    return None
+            found = req["filename"]
+            break
+    if found:  # only cache hits, so a miss is retried next poll
+        _filename_cache.update(key=key, filename=found)
+    return found
 
 
-def get_telnet_metadata():
-    """Get current track metadata from Liquidsoap telnet."""
-    resp = telnet_command(f"{OUTPUT_ID}.metadata")
+# (title, artist) -> filename of the on-air request; looked up once per track.
+_filename_cache = {"key": None, "filename": None}
+
+
+def get_telnet_metadata(resp=None):
+    """Get current track metadata from Liquidsoap telnet.
+
+    resp: an already-fetched "<output>.metadata" reply (from telnet_batch).
+    """
+    if resp is None:
+        resp = telnet_command(f"{OUTPUT_ID}.metadata")
     if not resp:
         return None
 
