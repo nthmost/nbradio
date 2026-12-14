@@ -2,7 +2,7 @@
 """KNOB - Now Playing HUD
 
 Low-tech terminal display showing current track, schedule, and stream info.
-Uses Rich for rendering, polls Icecast JSON + Liquidsoap telnet for data.
+Uses Rich for rendering; all data comes from radio-api /api/now-playing.
 """
 
 import argparse
@@ -18,65 +18,39 @@ from rich.table import Table
 from rich.text import Text
 from rich.console import Group
 
-from radio_common import (
-    get_scheduled_source,
-    get_next_change,
-    fetch_icecast_status,
-    get_harbor_status,
-    get_remaining,
-    get_telnet_metadata,
-    format_duration,
-    format_hour,
-)
 
 
-RADIO_API_URL = "http://localhost:8081/api/genre"
+RADIO_API_NOW_PLAYING = "http://localhost:8081/api/now-playing"
 
 
-def fetch_genre_override():
-    """Fetch current genre override from the radio API."""
+def fetch_now_playing():
+    """Everything this HUD shows comes from radio-api (it owns liquidsoap state)."""
     try:
-        req = urllib.request.Request(RADIO_API_URL, headers={"User-Agent": "nowplaying"})
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            data = json.loads(resp.read().decode())
-        if data.get("active"):
-            genre = data.get("genre", "")
-            subgenre = data.get("subgenre")
-            if subgenre:
-                return f"{genre} / {subgenre}"
-            return genre
+        req = urllib.request.Request(RADIO_API_NOW_PLAYING, headers={"User-Agent": "nowplaying"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return json.loads(resp.read().decode())
     except Exception:
-        pass
-    return None
+        return None
 
 
-def build_display(icecast, telnet_meta, remaining, genre_override=None,
-                   harbor_status=None):
-    """Build the Rich display."""
+def format_genre_override(g):
+    if not g:
+        return None
+    return f"{g['genre']} / {g['subgenre']}" if g.get("subgenre") else g.get("genre")
+
+
+def build_display(np):
+    """Build the Rich display from radio-api's /api/now-playing dict (or None)."""
     now = datetime.now()
-    hour = now.hour
-    current_source, current_fmt = get_scheduled_source(hour)
-    next_hour, next_source = get_next_change(hour)
+    np = np or {}
 
-    dj_connected = harbor_status and harbor_status.get("connected", False)
+    artist = np.get("artist", "")
+    title = np.get("title", "")
+    filename = np.get("filename", "")
 
-    # Track info
-    artist = ""
-    title = ""
-    filename = ""
-
-    if telnet_meta:
-        artist = telnet_meta.get("artist", "")
-        title = telnet_meta.get("title", "")
-        filename = telnet_meta.get("filename", "")
-
-    # Fall back to Icecast data if telnet didn't have it
-    if icecast and not (artist and title):
-        artist = artist or icecast.get("artist", "")
-        title = title or icecast.get("title", "")
-
-    # Build the track display
-    if artist and title:
+    if not np:
+        track_text = Text("radio-api unreachable", style="bold red")
+    elif artist and title:
         track_text = Text()
         track_text.append(artist, style="bold cyan")
         track_text.append(" - ", style="dim")
@@ -84,36 +58,18 @@ def build_display(icecast, telnet_meta, remaining, genre_override=None,
     elif title:
         track_text = Text(title, style="bold white")
     elif filename:
-        # Show just the filename basename if no metadata
-        import os
-        track_text = Text(os.path.basename(filename), style="bold white")
+        track_text = Text(filename, style="bold white")
     else:
         track_text = Text("No track info", style="dim")
 
-    # Remaining time
-    remaining_text = format_duration(remaining)
-
-    # Source from filename path or DJ status
-    if dj_connected:
-        detected_source = "LIVE DJ"
-    elif filename:
-        if "MOBCOIN" in filename:
-            detected_source = "Noisefloor"
-        elif "pandoras_box" in filename:
-            detected_source = "Pandora's Box"
-        else:
-            detected_source = "AUTODJ"
-    else:
-        detected_source = ""
-
-    source_display = detected_source or current_source
-
-    # Listeners
-    listeners = 0
-    peak = 0
-    if icecast:
-        listeners = icecast.get("listeners", 0)
-        peak = icecast.get("listener_peak", 0)
+    remaining_text = np.get("remaining_fmt", "--:--")
+    source_display = np.get("source", "")
+    current_source = np.get("scheduled_source", "")
+    next_source = np.get("next_source", "")
+    next_hour_fmt = np.get("next_hour_fmt", "")
+    listeners = np.get("listeners", 0)
+    peak = np.get("listener_peak", 0)
+    genre_override = format_genre_override(np.get("genre_override"))
 
     # Main track panel
     track_table = Table(show_header=False, box=None, padding=(0, 1))
@@ -140,12 +96,12 @@ def build_display(icecast, telnet_meta, remaining, genre_override=None,
 
     info_table.add_row(
         "SCHEDULE",
-        Text(f"{current_source} until {format_hour(next_hour)}", style="white"),
+        Text(f"{current_source} until {next_hour_fmt}", style="white"),
     )
     if next_source:
         info_table.add_row(
             "UP NEXT",
-            Text(f"{next_source} at {format_hour(next_hour)}", style="magenta"),
+            Text(f"{next_source} at {next_hour_fmt}", style="magenta"),
         )
     info_table.add_row(
         "LISTENERS",
@@ -210,14 +166,7 @@ def main():
     with Live(console=console, refresh_per_second=2, screen=True) as live:
         while True:
             try:
-                icecast = fetch_icecast_status()
-                telnet_meta = get_telnet_metadata()
-                remaining = get_remaining()
-                genre_override = fetch_genre_override()
-                harbor_status = get_harbor_status()
-                display = build_display(icecast, telnet_meta, remaining,
-                                        genre_override, harbor_status)
-                live.update(display)
+                live.update(build_display(fetch_now_playing()))
             except KeyboardInterrupt:
                 break
             except Exception:

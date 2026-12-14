@@ -2,7 +2,8 @@
 """KNOB Radio Control API
 
 Zero-dependency HTTP server for genre switching, track queueing, and playback
-control. Talks to Liquidsoap via telnet and queries the genre index SQLite DB.
+control. The only liquidsoap telnet client (commands, plus a state fallback);
+liquidsoap pushes track/DJ events here. Also queries the genre index SQLite DB.
 
 Port 8081 by default.
 """
@@ -72,7 +73,7 @@ def telnet_command(cmd, timeout=3):
         while lines and lines[-1].strip() in ("END", "Bye!"):
             lines.pop()
         return "\n".join(lines).strip()
-    except Exception as e:
+    except Exception:
         return None
 
 
@@ -158,6 +159,7 @@ class NowPlaying:
         self.remaining_ts = 0.0
         self.dj = {"connected": False, "client_ip": None}
         self.last_event_ts = None  # wall clock, for /api/now-playing debugging
+        self.track_started = None  # wall clock; a per-track key for change detection
         self._poll_cache = {"ts": 0.0}
         self._last_seed = 0.0
         self._icecast = {"data": None, "ts": 0.0}
@@ -175,6 +177,7 @@ class NowPlaying:
             self.remaining = _num(ev.get("remaining"))
             self.remaining_ts = time.monotonic()
             self.last_event_ts = time.time()
+            self.track_started = self.last_event_ts - 1.0  # radio.liq posts 1s in
         _queue_depth_cache["ts"] = 0  # a queued track may have just started
 
     def on_dj(self, ev):
@@ -263,6 +266,9 @@ class NowPlaying:
             "artist": artist,
             "title": title,
             "filename": os.path.basename(track["filename"]) if track["filename"] else "",
+            "filepath": track["filename"],
+            "track_started": (datetime.fromtimestamp(self.track_started).isoformat(timespec="seconds")
+                              if self.track_started and self.mode == "push" else None),
             "remaining": round(remaining, 1) if remaining is not None else None,
             "remaining_fmt": format_duration(remaining),
             "source": source,
