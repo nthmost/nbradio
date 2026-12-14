@@ -1,0 +1,14 @@
+# Restarts radio-listener when the jack goes silent with the stream up.
+# See radio-listener-watchdog.sh. Install: script -> /usr/local/bin/, this -> /etc/systemd/system/.
+[Unit]
+Description=Radio DJ Bay - Local Listener watchdog (restart on stalled playback)
+After=radio-listener.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/radio-listener-watchdog.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -89,7 +89,8 @@ How now-playing is kept current:
 |------|---------|
 | `radio.liq` | Main Liquidsoap configuration (schedule, sources, output) |
 | `radio.service` | Systemd service for Liquidsoap |
-| `radio-listener.service` | Local ALSA audio output via MPV |
+| `radio-listener.service` | Local ALSA audio output via MPV (drop-ins in `systemd/radio-listener.service.d/`: no ytdl, liquidsoap-level priority) |
+| `systemd/radio-listener-watchdog.{sh,service}` | Restarts radio-listener if the jack's playback stalls (PCM hw_ptr stuck / not RUNNING for 20s) while icecast has a source. mpv can wedge holding the card without exiting, so `Restart=always` alone never fires. Logs: `journalctl -u radio-listener-watchdog` |
 | `radio_api.py` | Control API and owner of now-playing state (port 8081) |
 | `radio-api.service` | Systemd service for radio-api |
 | `radio_common.py` | Shared helpers: schedule, Icecast status, telnet parsing (no third-party deps) |
