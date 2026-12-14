@@ -12,6 +12,8 @@ import argparse
 import json
 import os
 import random
+import shutil
+import subprocess
 import socket
 import sqlite3
 import threading
@@ -140,6 +142,23 @@ OVERDUE_SECS = 30.0        # remaining this far below zero => we missed a track 
 RESEED_MIN_INTERVAL = 30.0
 
 
+FFPROBE = shutil.which("ffprobe")
+
+
+def probe_duration(path):
+    """Real file duration via ffprobe (liquidsoap's remaining() at track start
+    can be way off, e.g. ~96s for a 206s ogg; it only converges while playing)."""
+    if not (FFPROBE and path and os.path.isfile(path)):
+        return None
+    try:
+        out = subprocess.run(
+            [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+        return float(out) if out else None
+    except Exception:
+        return None
+
+
 def _num(v):
     try:
         v = float(v)
@@ -176,7 +195,24 @@ class NowPlaying:
             self.remaining_ts = time.monotonic()
             self.last_event_ts = time.time()
             self.track_started = self.last_event_ts - 1.0  # radio.liq posts 1s in
+            started_mono = time.monotonic() - 1.0
+            path = self.track["filename"]
         _queue_depth_cache["ts"] = 0  # a queued track may have just started
+        if path and not self.dj["connected"]:
+            threading.Thread(target=self._refine_remaining, args=(path, started_mono),
+                             daemon=True).start()
+
+    def _refine_remaining(self, path, started_mono):
+        """Replace liquidsoap's start-of-track estimate with the real duration."""
+        dur = probe_duration(path)
+        if dur is None:
+            return
+        with self.lock:
+            if self.track["filename"] != path:  # track changed meanwhile
+                return
+            now = time.monotonic()
+            self.remaining = max(0.0, dur - (now - started_mono))
+            self.remaining_ts = now
 
     def on_dj(self, ev):
         with self.lock:
