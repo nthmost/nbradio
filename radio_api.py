@@ -64,6 +64,7 @@ def telnet_command(cmd, timeout=3):
 
 def queue_push(filepath):
     """Push a file to the Liquidsoap request queue. Returns True on success."""
+    _queue_depth_cache["ts"] = 0  # queue changed: next now-playing re-reads it
     resp = telnet_command(f"queue.push {filepath}")
     return resp is not None and "error" not in (resp or "").lower()
 
@@ -80,7 +81,22 @@ def queue_list():
 
 def queue_flush():
     """Flush all pending requests from the queue and skip the current queue track."""
+    _queue_depth_cache["ts"] = 0
     return telnet_command("queue.flush_and_skip")
+
+
+# /api/now-playing is polled every few seconds (panel), and each call used to open
+# a telnet connection just for queue_depth. Cache it; pushes/flushes clear it.
+QUEUE_DEPTH_TTL = 10  # seconds
+_queue_depth_cache = {"depth": 0, "ts": 0.0}
+
+
+def queue_depth_cached():
+    now = time.monotonic()
+    if now - _queue_depth_cache["ts"] >= QUEUE_DEPTH_TTL:
+        _queue_depth_cache["depth"] = len(queue_list())
+        _queue_depth_cache["ts"] = now
+    return _queue_depth_cache["depth"]
 
 
 def skip_track():
@@ -809,7 +825,7 @@ class RadioAPIHandler(BaseHTTPRequestHandler):
 
         # Augment with genre/queue state
         data["genre_override"] = feeder.status()
-        data["queue_depth"] = len(queue_list())
+        data["queue_depth"] = queue_depth_cached()
         json_response(self, data)
 
     # --- Index ---
