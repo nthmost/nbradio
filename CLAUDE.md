@@ -20,7 +20,7 @@ Internet radio station built with Liquidsoap and Icecast.
 | icecast2 | 8000 | icecast2 | Stream server, serves `/stream.ogg` |
 | liquidsoap | 8005 (DJ), 1234 (telnet) | liquidsoap | Audio routing, mixing, and scheduling |
 | radio-listener | - | radio | Outputs stream to local ALSA sound card |
-| knob-panel | 8082 | nthmost | **Primary public-facing KNOB panel** — FastAPI + SSE systems monitor. Repo: `~/projects/git/knob-conductor-panel/` |
+| knob-panel | 8082 | nthmost | **Primary public-facing KNOB panel** — FastAPI + SSE systems monitor. Repo: `~/projects/git/knob-panel/` |
 | nowplaying | 8080 | radio | Secondary dashboard and JSON API (legacy `/nbradio/` path) |
 
 ## Public URLs
